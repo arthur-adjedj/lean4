@@ -2527,6 +2527,56 @@ private partial def fieldsCannotBeUnitLikeArgs (lctx : LocalContext) (env : Envi
       || fieldsCannotBeUnitLikeArgs lctx env mode app nargs numParams (i+1) w b
   | _, _, _ => false
 
+/-- Stands for a field of a structure in a field type; never the head of a type. -/
+private def unitLikeUnknownField : Expr := .lit (.natVal 0)
+
+mutual
+/--
+Returns `true` if `type` is certainly neither a proposition nor unit-like, judging from head symbols.
+Structure parameters are instantiated while descending into fields. The state bounds the number of
+fields that are visited.
+-/
+private partial def isDataTypeQuickN (lctx : LocalContext) (env : Environment) (mode : EtaStructMode) (type : Expr) : StateM Nat Bool := do
+  let body := type.getForallBody
+  match body.getAppFn with
+  | .sort .. => return true
+  | .fvar fvarId =>
+    match lctx.find? fvarId with
+    | some (.cdecl (type := t) ..) => return resultSortNeverZero t
+    | _ => return false
+  | .const c _ =>
+    match env.find? c with
+    | some (.inductInfo ival) =>
+      if !resultSortNeverZero ival.type then return false
+      match unitLikeCandidateCtor? env mode ival with
+      | none => return true
+      | some ctor => hasDataFieldQuickN lctx env mode ival.numParams ctor body
+    | some (.axiomInfo v)  => return resultSortNeverZero v.type
+    | some (.opaqueInfo v) => return resultSortNeverZero v.type
+    | _ => return false
+  | _ => return false
+
+/-- Returns `true` if the structure application `app` certainly has a field satisfying `isDataTypeQuickN`. -/
+private partial def hasDataFieldQuickN (lctx : LocalContext) (env : Environment) (mode : EtaStructMode)
+    (numParams : Nat) (ctor : Name) (app : Expr) : StateM Nat Bool := do
+  let some (.ctorInfo cval) := env.find? ctor | return false
+  let mut subst := app.getAppArgs
+  if subst.size > numParams then return false
+  while subst.size < numParams do
+    subst := subst.push unitLikeUnknownField
+  hasDataFieldQuickNAux lctx env mode (cval.type.getForallBodyMaxDepth numParams) subst
+
+private partial def hasDataFieldQuickNAux (lctx : LocalContext) (env : Environment) (mode : EtaStructMode)
+    (ctorType : Expr) (subst : Array Expr) : StateM Nat Bool := do
+  let .forallE _ d b _ := ctorType | return false
+  let fuel ← get
+  if fuel == 0 then return false
+  set (fuel - 1)
+  let d := if d.hasLooseBVars then d.instantiateRev subst else d
+  if (← isDataTypeQuickN lctx env mode d) then return true
+  hasDataFieldQuickNAux lctx env mode b (subst.push unitLikeUnknownField)
+end
+
 inductive UnitLikeQuick where
   | /-- certainly not unit-like -/ reject
   | /-- the head is an unassigned metavariable -/ stuck
@@ -2598,6 +2648,59 @@ private def termTypeQuick (lctx : LocalContext) (env : Environment) (mode : EtaS
         | none => .unknown
       | none => .unknown
     | _ => .unknown
+
+/-- `typeHeadQuick` with the nested field scan. -/
+private partial def typeHeadQuickN (lctx : LocalContext) (env : Environment) (mode : EtaStructMode) (instantiated : Bool)
+    (ty : Expr) (app : Expr) (nargs : Nat) : UnitLikeQuick :=
+  let b := ty.getForallBody
+  match b.getAppFn with
+  | .sort .. => .reject
+  | .bvar idx =>
+    let k := forallDepth ty 0
+    if idx < k then .reject
+    else
+      let j := idx - k
+      if j < nargs then
+        let arg := app.getArg! (nargs - 1 - j) nargs
+        if arg.hasLooseBVars then .unknown else typeHeadQuickN lctx env mode instantiated arg arg 0
+      else .unknown
+  | .fvar fvarId =>
+    match lctx.find? fvarId with
+    | some (.cdecl ..) => .reject
+    | _ => .unknown
+  | .mvar .. => if instantiated then .stuck else .unknown
+  | .const c _ =>
+    match env.find? c with
+    | some (.inductInfo ival) =>
+      match unitLikeCandidateCtor? env mode ival with
+      | none => .reject
+      | some ctor =>
+        if Id.run ((hasDataFieldQuickN lctx env mode ival.numParams ctor b).run' 32) then .reject
+        else if ty.isForall then .unknown else .candidate
+    | some (.axiomInfo _) | some (.opaqueInfo _) => .reject
+    | some (.quotInfo v) => if v.kind matches .type then .reject else .unknown
+    | _ => .unknown
+  | _ => .unknown
+
+private def termTypeQuickN (lctx : LocalContext) (env : Environment) (mode : EtaStructMode) (e : Expr) : UnitLikeQuick :=
+  match e with
+  | .lit .. | .sort .. | .forallE .. => .reject
+  | _ =>
+    let nargs := e.getAppNumArgs
+    let fnType? : Option Expr := match e.getAppFn with
+      | .const c _ => (env.find? c).map ConstantInfo.type
+      | .fvar fvarId => (lctx.find? fvarId).map LocalDecl.type
+      | _ => none
+    match fnType?.bind (stripForallsN nargs) with
+    | some r => typeHeadQuickN lctx env mode false r e nargs
+    | none => .unknown
+
+@[inline] private def typeHeadQuickV (lctx : LocalContext) (env : Environment) (mode : EtaStructMode) (instantiated : Bool) (ty : Expr) : UnitLikeQuick :=
+  if unitLikeVariant == 35 then typeHeadQuickN lctx env mode instantiated ty ty 0
+  else typeHeadQuick lctx env mode true instantiated ty ty 0
+
+@[inline] private def termTypeQuickV (lctx : LocalContext) (env : Environment) (mode : EtaStructMode) (e : Expr) : UnitLikeQuick :=
+  if unitLikeVariant == 35 then termTypeQuickN lctx env mode e else termTypeQuick lctx env mode e
 
 /-- Round-1 term-level check: literals, sorts, pis, and constructor applications. -/
 private def termCannotBeUnitLike (env : Environment) (mode : EtaStructMode) (e : Expr) : Bool :=
@@ -2692,6 +2795,8 @@ Variants:
   with the permanent defeq cache (also remembering stuck results for types with mvars).
 * `32`: `31`, but only expensive computations are remembered. `34`: `32` without the check on `s`.
 * `33`: `24`, but only expensive computations are remembered.
+* `35`: `31` with a field scan that descends into nested structures; closed types are always
+  remembered, other types only if expensive.
 -/
 private partial def isUnitLikeType (e : Expr) : MetaM LBool := do
   let v := unitLikeVariant
@@ -2708,27 +2813,27 @@ private partial def isUnitLikeType (e : Expr) : MetaM LBool := do
     let mode := (← getConfig).etaStruct
     let mut e := e
     let mut candidate := false
-    match typeHeadQuick lctx env mode true (!e.hasMVar) e e 0 with
+    match typeHeadQuickV lctx env mode (!e.hasMVar) e with
     | .reject => ulStat? 3; return .false
     | .stuck  => ulStat? 5; return .undef
     | q =>
       candidate := q matches .candidate
       if e.hasMVar then
         e ← instantiateMVars e
-        match typeHeadQuick lctx env mode true true e e 0 with
+        match typeHeadQuickV lctx env mode true e with
         | .reject => ulStat? 4; return .false
         | .stuck  => ulStat? 5; return .undef
         | q => candidate := q matches .candidate
     if unitLikeStatsMode != 0 then
       ulStat (if e.hasMVar then 24 else if e.hasFVar then 25 else 26)
-    if v == 31 || v == 32 || v == 34 then
+    if v == 31 || v == 32 || v == 34 || v == 35 then
       let mode := if candidate then 2 else 1
       if (← read).customCanUnfoldPredicate?.isSome then
         isUnitLikeTypeSlow e candidate
       else if e.hasFVar || e.hasMVar then
         isUnitLikeTypeLCached .scoped e.hasExprMVar e mode (adaptive := v != 31)
       else
-        isUnitLikeTypeCached e mode (adaptive := v != 31)
+        isUnitLikeTypeCached e mode (adaptive := v == 32 || v == 34)
     else if v == 33 then
       isUnitLikeTypeLCached .all e.hasExprMVar e (if candidate then 2 else 1) (adaptive := true)
     else if v == 20 || v == 25 then
@@ -2757,7 +2862,7 @@ private partial def isUnitLikeTypeSlow (e : Expr) (candidate : Bool := false) : 
   -- an application of a structure is already in weak head normal form, and is not stuck
   let e' ← if candidate then pure e else whnf e
   if !candidate && e' != e then
-    match typeHeadQuick (← getLCtx) (← getEnv) (← getConfig).etaStruct true true e' e' 0 with
+    match typeHeadQuickV (← getLCtx) (← getEnv) (← getConfig).etaStruct true e' with
     | .reject => ulStat? 7; return .false
     | .stuck  => ulStat? 8; return .undef
     | _ => pure ()
@@ -2868,7 +2973,7 @@ private def isDefEqUnitLikeOld (t : Expr) (s : Expr) : MetaM Bool := do
 
 /-- Variants using the full term-level check. -/
 @[inline] private def unitLikeUsesTermQuick (v : Nat) : Bool :=
-  (v ≥ 20 && v ≤ 24) || v == 26 || v == 27 || (v ≥ 30 && v ≤ 34)
+  (v ≥ 20 && v ≤ 24) || v == 26 || v == 27 || (v ≥ 30 && v ≤ 35)
 
 private def isDefEqUnitLikeStats (t : Expr) (s : Expr) : MetaM Bool := do
   let v := unitLikeVariant
@@ -2877,8 +2982,8 @@ private def isDefEqUnitLikeStats (t : Expr) (s : Expr) : MetaM Bool := do
   let mode := (← getConfig).etaStruct
   ulStat 0
   let t0 ← IO.monoNanosNow
-  let qt := termTypeQuick lctx env mode t
-  let qs := if qt matches .reject then qt else termTypeQuick lctx env mode s
+  let qt := termTypeQuickV lctx env mode t
+  let qs := if qt matches .reject then qt else termTypeQuickV lctx env mode s
   let t1 ← IO.monoNanosNow
   ulStat 32 (t1 - t0)
   if qt matches .reject then ulStat 1 else if qs matches .reject then ulStat 2
@@ -2890,9 +2995,9 @@ private def isDefEqUnitLikeStats (t : Expr) (s : Expr) : MetaM Bool := do
     if ref matches .true then
       ulStat 21
       if qt matches .reject then ulStat 40
-      if (typeHeadQuick lctx env mode true (!tType.hasMVar) tType tType 0) matches .reject | .stuck then ulStat 42
+      if (typeHeadQuickV lctx env mode (!tType.hasMVar) tType) matches .reject | .stuck then ulStat 42
       let tTypeI ← instantiateMVars tType
-      if (typeHeadQuick lctx env mode true true tTypeI tTypeI 0) matches .reject | .stuck then ulStat 42
+      if (typeHeadQuickV lctx env mode true tTypeI) matches .reject | .stuck then ulStat 42
       if tTypeI.hasExprMVar then ulStat 23
     if r then
       ulStat 22
@@ -2935,9 +3040,9 @@ private def isDefEqUnitLike (t : Expr) (s : Expr) : MetaM Bool := do
         let env ← getEnv
         let lctx ← getLCtx
         let mode := (← getConfig).etaStruct
-        if termTypeQuick lctx env mode t matches .reject then return false
+        if termTypeQuickV lctx env mode t matches .reject then return false
         if v != 34 then
-          if termTypeQuick lctx env mode s matches .reject then return false
+          if termTypeQuickV lctx env mode s matches .reject then return false
       let tType ← inferType t
       let isUnit ← isUnitLikeType tType
       if isUnit matches .false | .undef then return false

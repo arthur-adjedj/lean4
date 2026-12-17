@@ -1,0 +1,21 @@
+base mean 7445.648 G instructions over 5 runs, stdev 1.74 G (0.023%)
+variant                                              runs     mean G   delta G  delta %
+base (branch, fixed)                                    5   7445.648     +0.00   +0.000
+0  master rule (zero-field structures only)             3   7440.823     -4.83   -0.065
+2  base without cache                                   1   7455.149     +9.50   +0.128
+28 base + remember stuck results                        1   7442.737     -2.91   -0.039
+27 base + term-level quick check                        3   7428.391    -17.26   -0.232
+25 type-level quick check only, no cache                1   7437.933     -7.71   -0.104
+20 quick checks, no cache                               2   7428.252    -17.40   -0.234
+26 quick checks, no cache, eager field telescope        1   7427.314    -18.33   -0.246
+21 quick checks + closed-only cache                     1   7429.409    -16.24   -0.218
+22 quick checks + closed/scoped/transient caches        1   7429.585    -16.06   -0.216
+31 quick checks + closed/scoped caches                  1   7428.482    -17.17   -0.231
+32 as 31, remember only expensive results               2   7430.331    -15.32   -0.206
+34 as 32, without the check on s                        1   7431.710    -13.94   -0.187
+23 quick checks + base cache                            2   7427.161    -18.49   -0.248
+24 quick checks + never-reset cache incl. stuck         1   7425.778    -19.87   -0.267
+33 as 24, remember only expensive results               2   7429.021    -16.63   -0.223
+30 as 22, types with mvars not explored                 1   7426.421    -19.23   -0.258
+35 as 31 + nested field scan                            2   7430.539    -15.11   -0.203
+final clean implementation (separate binary)            2   7427.032    -18.62   -0.250

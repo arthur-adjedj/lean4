@@ -1,0 +1,34 @@
+case                                        v99   (k instructions / check)
+Nat                                        51.1
+Type (terms are types)                     46.1
+Nat → Nat                                  51.2
+String                                     62.1
+Nat × Nat                                  59.5
+TwoNat                                     57.6
+Fin 5                                      54.5
+Array Nat                                  57.8
+MyNat (def)                                66.6
+M Nat (monad stack)                        67.6
+MetaM Nat                                  63.0
+Wrap (Wrap Nat)                            65.2
+?α                                         55.9
+List ?α                                    53.1
+?α × Nat                                   61.0
+α (fvar)                                   48.8
+List α                                     52.8
+α × β                                      59.1
+α → β                                      48.9
+Option (α × β)                             52.9
+Monad m                                    73.4
+m α                                        49.1
+StateT α m β                               94.4
+Unit × α                                   61.2
+Unit (succeeds)                            41.7
+Empty0 (succeeds)                          48.6
+Unit × Unit (succeeds*)                    56.4
+Deep (succeeds*)                           94.7
+Nat → Unit (succeeds*)                     41.5
+S14 nested unit-like (succeeds*)          286.3
+T d, closed d (deep unfolding)            146.3
+T d, open d (deep unfolding)             4771.5
+T d, mvar d (deep unfolding)             5060.1

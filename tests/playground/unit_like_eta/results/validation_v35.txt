@@ -1,0 +1,38 @@
+files with stats: 2705
+calls                                                     3115226   100.000%
+term-level reject via t                                   2771971    88.981%
+term-level reject via s (t unknown)                        218547     7.015%
+type quick reject (before instantiateMVars)               3046245    97.786%
+type quick reject (after instantiateMVars)                  13300     0.427%
+type head stuck on mvar                                     18041     0.579%
+survive quick checks: type has mvar                          5683     0.182%
+survive quick checks: type has fvar, no mvar                28776     0.924%
+survive quick checks: closed type                            8099     0.260%
+slow path entered (incl. nested)                            36677     1.177%
+slow: rejected right after whnf                             26751     0.859%
+slow: stuck right after whnf                                    3     0.000%
+slow: pi telescope                                           1499     0.048%
+slow: structure fields examined                              5177     0.166%
+slow: lazy walk fell back to telescope                          0     0.000%
+slow result true                                              265     0.009%
+slow result false                                            8762     0.281%
+slow result undef                                             896     0.029%
+Bool cache miss                                              2713     0.087%
+Bool cache hit                                               5386     0.173%
+scoped cache miss                                           33964     1.090%
+scoped cache hit                                              495     0.016%
+trans cache miss                                                0     0.000%
+trans cache hit                                                 0     0.000%
+all cache miss                                                  0     0.000%
+all cache hit                                                   0     0.000%
+eager core invocations                                          0     0.000%
+unit-like = true (top level)                                  546     0.018%
+final defeq success                                            15     0.000%
+true with mvars in type                                         0     0.000%
+ns term-level check                                         5.053 s   (  1622.1 ns/call)
+ns inferType                                                0.000 s   (     0.0 ns/call)
+ns type-level decision                                      0.000 s   (     0.0 ns/call)
+VIOLATION term reject (t) but reference true                    0     0.000%
+VIOLATION term reject (s) but reference success                 0     0.000%
+VIOLATION type quick reject/stuck but reference true            0     0.000%
+VIOLATION variant disagrees with reference                      0     0.000%

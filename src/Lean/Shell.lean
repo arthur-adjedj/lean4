@@ -7,6 +7,7 @@ module
 
 prelude
 import Lean.Elab.Frontend
+import Lean.Meta.ExprDefEq
 import Lean.Elab.ParseImportsFast
 import Lean.Server.Watchdog
 import Lean.Server.FileWorker
@@ -559,6 +560,7 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
       initLLVM
       profileitIO "LLVM code generation" opts.leanOpts do
         emitLLVM env mainModuleName bc
+  Meta.dumpUnitLikeStats
   displayCumulativeProfilingTimes
   if Internal.hasAddressSanitizer () then
     return if env?.isSome then 0 else 1

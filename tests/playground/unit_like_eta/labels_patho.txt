@@ -1,0 +1,4 @@
+S14 nested unit-like (succeeds*)
+T d, closed d (deep unfolding)
+T d, open d (deep unfolding)
+T d, mvar d (deep unfolding)

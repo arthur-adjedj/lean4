@@ -2403,6 +2403,217 @@ private def isDefEqApp (t s : Expr) : MetaM Bool := do
   else
     checkpointDefEq (Meta.isExprDefEqAux tFn s.getAppFn <&&> isDefEqArgs tFn t.getAppArgs s.getAppArgs)
 
+/-! ## Unit-like eta: experiment scaffolding (variant selected by `LEAN_UNITLIKE_VARIANT`) -/
+
+builtin_initialize unitLikeVariant : Nat ← do
+  match (← IO.getEnv "LEAN_UNITLIKE_VARIANT") with
+  | some s => return s.toNat?.getD 1
+  | none => return 1
+
+/-- `0`: off, `1`: counters and timers, `2`: additionally validate the quick checks against the reference. -/
+builtin_initialize unitLikeStatsMode : Nat ← do
+  match (← IO.getEnv "LEAN_UNITLIKE_STATS") with
+  | some s => return s.toNat?.getD 1
+  | none => return 0
+
+builtin_initialize unitLikeStats : IO.Ref (Array Nat) ← IO.mkRef (Array.replicate 64 0)
+builtin_initialize unitLikeHeads : IO.Ref (NameMap Nat) ← IO.mkRef {}
+
+private def ulStat (i : Nat) (n : Nat := 1) : MetaM Unit :=
+  unitLikeStats.modify fun a => a.modify i (· + n)
+
+@[inline] private def ulStat? (i : Nat) : MetaM Unit := do
+  if unitLikeStatsMode != 0 then ulStat i
+
+private def ulHead (kind : Name) (n : Name) : MetaM Unit :=
+  unitLikeHeads.modify fun m => let k := kind ++ n; m.insert k ((m.find? k).getD 0 + 1)
+
+def dumpUnitLikeStats : IO Unit := do
+  if unitLikeStatsMode != 0 then
+    let a ← unitLikeStats.get
+    IO.eprintln s!"UNITLIKE_STATS {a.toList}"
+    let m ← unitLikeHeads.get
+    for (k, v) in m do
+      IO.eprintln s!"UNITLIKE_HEAD {k} {v}"
+
+private def useEtaStructPure (env : Environment) (mode : EtaStructMode) (inductName : Name) : Bool :=
+  match mode with
+  | .none => false
+  | .all  => true
+  | .notClasses => !isClass env inductName
+
+/-- The constructor of `ival` if it is a non-recursive structure without indices with eta enabled. -/
+private def unitLikeCandidateCtor? (env : Environment) (mode : EtaStructMode) (ival : InductiveVal) : Option Name :=
+  if ival.isRec || ival.numIndices != 0 then none
+  else match ival.ctors with
+    | [ctor] => if useEtaStructPure env mode ival.name then some ctor else none
+    | _ => none
+
+private def resultSortNeverZero (type : Expr) : Bool :=
+  match type.getForallBody with
+  | .sort l => l.isNeverZero
+  | _ => false
+
+private def forallDepth : Expr → Nat → Nat
+  | .forallE _ _ b _, n => forallDepth b (n+1)
+  | _, n => n
+
+private def stripForallsN : Nat → Expr → Option Expr
+  | 0,   e => some e
+  | n+1, .forallE _ _ b _ => stripForallsN n b
+  | _,   _ => none
+
+mutual
+/--
+`true` if `type` (which may contain loose bound variables) is certainly neither a proposition nor
+unit-like. Only looks at head symbols; `depth` bounds the nesting of structures.
+-/
+private partial def neverUnitLikeNorProp (env : Environment) (mode : EtaStructMode) (depth : Nat) (type : Expr) : Bool :=
+  match type.getForallBody.getAppFn with
+  | .sort .. => true
+  | .const c _ =>
+    match env.find? c with
+    | some (.inductInfo ival) =>
+      if !resultSortNeverZero ival.type then false
+      else match unitLikeCandidateCtor? env mode ival with
+        | none => true
+        | some ctor =>
+          if depth == 0 then false
+          else match env.find? ctor with
+            | some (.ctorInfo cval) => fieldsCannotBeUnitLike env mode (depth - 1) ival.numParams 8 cval.type
+            | _ => false
+    | some (.axiomInfo v)  => resultSortNeverZero v.type
+    | some (.opaqueInfo v) => resultSortNeverZero v.type
+    | _ => false
+  | _ => false
+
+/-- Scans at most `width` field types of a constructor type, skipping the first `numParams` binders. -/
+private partial def fieldsCannotBeUnitLike (env : Environment) (mode : EtaStructMode) (depth : Nat) : Nat → Nat → Expr → Bool
+  | n+1, w,   .forallE _ _ b _ => fieldsCannotBeUnitLike env mode depth n w b
+  | 0,   w+1, .forallE _ d b _ => neverUnitLikeNorProp env mode depth d || fieldsCannotBeUnitLike env mode depth 0 w b
+  | _,   _,   _ => false
+end
+
+/-- `true` if the closed type argument `arg` is certainly neither a proposition nor unit-like, even when applied. -/
+private def argNeverUnitLikeNorProp (lctx : LocalContext) (env : Environment) (mode : EtaStructMode) (arg : Expr) : Bool :=
+  if arg.hasLooseBVars then false else
+  match arg.getForallBody.getAppFn with
+  | .fvar fvarId =>
+    match lctx.find? fvarId with
+    | some (.cdecl (type := t) ..) => resultSortNeverZero t
+    | _ => false
+  | _ => neverUnitLikeNorProp env mode 2 arg
+
+/--
+Like `fieldsCannotBeUnitLike`, but additionally resolves field types headed by a parameter using the
+arguments of the structure application `app` (with `nargs` arguments).
+`i` is the number of constructor binders already traversed.
+-/
+private partial def fieldsCannotBeUnitLikeArgs (lctx : LocalContext) (env : Environment) (mode : EtaStructMode)
+    (app : Expr) (nargs : Nat) (numParams : Nat) : Nat → Nat → Expr → Bool
+  | i, w+1, .forallE _ d b _ =>
+    if i < numParams then fieldsCannotBeUnitLikeArgs lctx env mode app nargs numParams (i+1) (w+1) b
+    else
+      (match d.getForallBody.getAppFn with
+       | .bvar idx =>
+         let k := forallDepth d 0
+         if idx < k || idx - k ≥ i then false
+         else
+           let p := i - 1 - (idx - k)
+           if p < numParams && p < nargs then
+             argNeverUnitLikeNorProp lctx env mode (app.getArg! p nargs)
+           else false
+       | _ => neverUnitLikeNorProp env mode 2 d)
+      || fieldsCannotBeUnitLikeArgs lctx env mode app nargs numParams (i+1) w b
+  | _, _, _ => false
+
+inductive UnitLikeQuick where
+  | /-- certainly not unit-like -/ reject
+  | /-- the head is an unassigned metavariable -/ stuck
+  | /-- an application of a structure that may be unit-like, not under binders -/ candidate
+  | unknown
+  deriving Inhabited
+
+/--
+Quick, purely syntactic test of whether the type `ty` can be unit-like.
+`ty` may contain loose bound variables: beyond its own binders, the loose bound variable `j` refers
+to the argument `nargs - 1 - j` of `app` (pass `nargs := 0` for a closed `ty`).
+If `instantiated` is `true`, `ty` is assumed to be `instantiateMVars`-normal.
+-/
+private partial def typeHeadQuick (lctx : LocalContext) (env : Environment) (mode : EtaStructMode) (scan : Bool) (instantiated : Bool)
+    (ty : Expr) (app : Expr) (nargs : Nat) : UnitLikeQuick :=
+  let b := ty.getForallBody
+  match b.getAppFn with
+  | .sort .. => .reject
+  | .bvar idx =>
+    let k := forallDepth ty 0
+    if idx < k then .reject
+    else
+      let j := idx - k
+      if j < nargs then
+        let arg := app.getArg! (nargs - 1 - j) nargs
+        if arg.hasLooseBVars then .unknown else typeHeadQuick lctx env mode scan instantiated arg arg 0
+      else .unknown
+  | .fvar fvarId =>
+    match lctx.find? fvarId with
+    | some (.cdecl ..) => .reject
+    | _ => .unknown
+  | .mvar .. => if instantiated then .stuck else .unknown
+  | .const c _ =>
+    match env.find? c with
+    | some (.inductInfo ival) =>
+      match unitLikeCandidateCtor? env mode ival with
+      | none => .reject
+      | some ctor =>
+        if !scan then .unknown else
+        match env.find? ctor with
+        | some (.ctorInfo cval) =>
+          if fieldsCannotBeUnitLikeArgs lctx env mode b b.getAppNumArgs ival.numParams 0 8 cval.type then .reject
+          else if ty.isForall then .unknown else .candidate
+        | _ => .unknown
+    | some (.axiomInfo _) | some (.opaqueInfo _) => .reject
+    | some (.quotInfo v) => if v.kind matches .type then .reject else .unknown
+    | _ => .unknown
+  | _ => .unknown
+
+/-- Quick test of whether the type of `e` can be unit-like, without inferring it. -/
+private def termTypeQuick (lctx : LocalContext) (env : Environment) (mode : EtaStructMode) (e : Expr) : UnitLikeQuick :=
+  match e with
+  | .lit .. | .sort .. | .forallE .. => .reject
+  | _ =>
+    let nargs := e.getAppNumArgs
+    match e.getAppFn with
+    | .const c _ =>
+      match env.find? c with
+      | some info =>
+        match stripForallsN nargs info.type with
+        | some r => typeHeadQuick lctx env mode true false r e nargs
+        | none => .unknown
+      | none => .unknown
+    | .fvar fvarId =>
+      match lctx.find? fvarId with
+      | some decl =>
+        match stripForallsN nargs decl.type with
+        | some r => typeHeadQuick lctx env mode true false r e nargs
+        | none => .unknown
+      | none => .unknown
+    | _ => .unknown
+
+/-- Round-1 term-level check: literals, sorts, pis, and constructor applications. -/
+private def termCannotBeUnitLike (env : Environment) (mode : EtaStructMode) (e : Expr) : Bool :=
+  match e with
+  | .lit .. | .sort .. | .forallE .. => true
+  | _ =>
+    match e.getAppFn with
+    | .const c _ =>
+      match env.find? c with
+      | some (.ctorInfo cval) =>
+        match env.find? cval.induct with
+        | some (.inductInfo ival) => (unitLikeCandidateCtor? env mode ival).isNone
+        | _ => false
+      | _ => false
+    | _ => false
+
 @[inline] private def cachedUnitLike? (key : ExprConfigCacheKey) : MetaM (Option Bool) := do
   return (← get).cache.isUnitLike.find? key
 
@@ -2412,19 +2623,197 @@ private def cacheUnitLike (key : ExprConfigCacheKey) (lb : LBool) : MetaM Unit :
   let b := match lb with | .true => true | .false => false |.undef => unreachable!
   modify fun s => { s with cache.isUnitLike := s.cache.isUnitLike.insert key b }
 
+/-- Results computed with fewer small allocations than this are not worth remembering. -/
+def unitLikeCacheMinWork : Nat := 100
+
+/-- Histogram (log2 buckets, stats slots 48..63) of the work of uncached slow-path computations. -/
+private def ulWork (n : Nat) : MetaM Unit :=
+  ulStat (48 + min 15 n.log2)
+
+/-- Which of the `LBool`-valued experimental caches to use. -/
+inductive UnitLikeCacheKind where
+  | scoped | trans | all
+
+@[inline] private def getLCache (k : UnitLikeCacheKind) : MetaM (PersistentHashMap ExprConfigCacheKey LBool) := do
+  match k with
+  | .scoped => return (← get).cache.isUnitLikeScoped
+  | .trans  => return (← get).cache.isUnitLikeTrans
+  | .all    => return (← get).cache.isUnitLikeAll
+
+private def insertLCache (k : UnitLikeCacheKind) (key : ExprConfigCacheKey) (v : LBool) : MetaM Unit :=
+  match k with
+  | .scoped => modify fun s => { s with cache.isUnitLikeScoped := s.cache.isUnitLikeScoped.insert key v }
+  | .trans  => modify fun s => { s with cache.isUnitLikeTrans := s.cache.isUnitLikeTrans.insert key v }
+  | .all    => modify fun s => { s with cache.isUnitLikeAll := s.cache.isUnitLikeAll.insert key v }
+
 mutual
-private partial def isUnitLikeType (e : Expr) : MetaM LBool := do
-  let e ← instantiateMVars e
+private partial def isUnitLikeTypeCached (e : Expr) (slow : Nat) (adaptive := false) : MetaM LBool := do
   let key ← mkExprConfigCacheKey e
   match (← cachedUnitLike? key) with
-    | some b => pure b.toLBool
+    | some b =>
+      ulStat? 16
+      pure b.toLBool
     | none   =>
-      let isUnit ← isUnitLikeTypeCore e
+      ulStat? 15
+      let hb ← IO.getNumHeartbeats
+      let isUnit ← if slow == 0 then isUnitLikeTypeCore e else isUnitLikeTypeSlow e (slow == 2)
+      if unitLikeStatsMode != 0 then ulWork ((← IO.getNumHeartbeats) - hb)
+      if adaptive && (← IO.getNumHeartbeats) - hb < unitLikeCacheMinWork then return isUnit
       cacheUnitLike key isUnit
       return isUnit
 
+private partial def isUnitLikeTypeLCached (kind : UnitLikeCacheKind) (cacheUndef : Bool) (e : Expr) (slow : Nat) (adaptive := false) : MetaM LBool := do
+  let key ← mkExprConfigCacheKey e
+  match (← getLCache kind).find? key with
+    | some b =>
+      ulStat? (match kind with | .scoped => 18 | .trans => 20 | .all => 28)
+      pure b
+    | none   =>
+      ulStat? (match kind with | .scoped => 17 | .trans => 19 | .all => 27)
+      let hb ← IO.getNumHeartbeats
+      let isUnit ← if slow == 0 then isUnitLikeTypeCore e else isUnitLikeTypeSlow e (slow == 2)
+      if unitLikeStatsMode != 0 then ulWork ((← IO.getNumHeartbeats) - hb)
+      if adaptive && (← IO.getNumHeartbeats) - hb < unitLikeCacheMinWork then return isUnit
+      if cacheUndef || !(isUnit matches .undef) then
+        insertLCache kind key isUnit
+      return isUnit
+
+/--
+Variants:
+* `1`: base (expression cache, never reset, non-stuck results only). `2`: no cache.
+* `20`: quick checks, no cache. `21`: + cache for closed types. `22`: + scoped caches
+  (closed: permanent; with fvars: reset with the permanent defeq cache; with mvars: reset with the
+  transient defeq cache, also remembers stuck results). `23`: + base cache. `24`: + never-reset cache
+  that also remembers stuck results for types with mvars.
+* `25`: `20` without the term-level check. `26`: `20` with the eager field telescope.
+* `27`: base + term-level check. `28`: base, also remembering stuck results for types with mvars.
+* `30`: `22`, but types with mvars that survive the quick checks are not explored.
+* `31`: quick checks; closed types use a permanent cache, all other types a cache that is reset
+  with the permanent defeq cache (also remembering stuck results for types with mvars).
+* `32`: `31`, but only expensive computations are remembered. `34`: `32` without the check on `s`.
+* `33`: `24`, but only expensive computations are remembered.
+-/
+private partial def isUnitLikeType (e : Expr) : MetaM LBool := do
+  let v := unitLikeVariant
+  if v == 1 || v == 27 then
+    isUnitLikeTypeCached (← instantiateMVars e) (slow := 0)
+  else if v == 2 then
+    isUnitLikeTypeCore (← instantiateMVars e)
+  else if v == 28 then
+    let e ← instantiateMVars e
+    isUnitLikeTypeLCached .all e.hasExprMVar e (slow := 0)
+  else
+    let lctx ← getLCtx
+    let env ← getEnv
+    let mode := (← getConfig).etaStruct
+    let mut e := e
+    let mut candidate := false
+    match typeHeadQuick lctx env mode true (!e.hasMVar) e e 0 with
+    | .reject => ulStat? 3; return .false
+    | .stuck  => ulStat? 5; return .undef
+    | q =>
+      candidate := q matches .candidate
+      if e.hasMVar then
+        e ← instantiateMVars e
+        match typeHeadQuick lctx env mode true true e e 0 with
+        | .reject => ulStat? 4; return .false
+        | .stuck  => ulStat? 5; return .undef
+        | q => candidate := q matches .candidate
+    if unitLikeStatsMode != 0 then
+      ulStat (if e.hasMVar then 24 else if e.hasFVar then 25 else 26)
+    if v == 31 || v == 32 || v == 34 then
+      let mode := if candidate then 2 else 1
+      if (← read).customCanUnfoldPredicate?.isSome then
+        isUnitLikeTypeSlow e candidate
+      else if e.hasFVar || e.hasMVar then
+        isUnitLikeTypeLCached .scoped e.hasExprMVar e mode (adaptive := v != 31)
+      else
+        isUnitLikeTypeCached e mode (adaptive := v != 31)
+    else if v == 33 then
+      isUnitLikeTypeLCached .all e.hasExprMVar e (if candidate then 2 else 1) (adaptive := true)
+    else if v == 20 || v == 25 then
+      isUnitLikeTypeSlow e
+    else if v == 26 then
+      isUnitLikeTypeCore e
+    else if v == 23 then
+      isUnitLikeTypeCached e (slow := 1)
+    else if v == 24 then
+      isUnitLikeTypeLCached .all e.hasExprMVar e (slow := 1)
+    else if (← read).customCanUnfoldPredicate?.isSome then
+      isUnitLikeTypeSlow e
+    else if e.hasMVar then
+      if v == 22 then isUnitLikeTypeLCached .trans true e (slow := 1)
+      else if v == 30 then return .undef
+      else isUnitLikeTypeSlow e
+    else if e.hasFVar then
+      if v == 22 || v == 30 then isUnitLikeTypeLCached .scoped false e (slow := 1)
+      else isUnitLikeTypeSlow e
+    else
+      isUnitLikeTypeCached e (slow := 1)
+
+/-- `e` is `instantiateMVars`-normal and survived the quick checks. -/
+private partial def isUnitLikeTypeSlow (e : Expr) (candidate : Bool := false) : MetaM LBool := do
+  ulStat? 6
+  -- an application of a structure is already in weak head normal form, and is not stuck
+  let e' ← if candidate then pure e else whnf e
+  if !candidate && e' != e then
+    match typeHeadQuick (← getLCtx) (← getEnv) (← getConfig).etaStruct true true e' e' 0 with
+    | .reject => ulStat? 7; return .false
+    | .stuck  => ulStat? 8; return .undef
+    | _ => pure ()
+  let r ←
+    if e'.isForall then
+      ulStat? 9
+      forallTelescopeReducing (whnfType := true) e' fun _ body => isUnitLikeStructApp body
+    else
+      isUnitLikeStructApp e' (checkStuck := !candidate)
+  if unitLikeStatsMode != 0 then
+    ulStat (match r with | .true => 12 | .false => 13 | .undef => 14)
+  return r
+
+/-- `tType` is in weak head normal form and is not a pi type. -/
+private partial def isUnitLikeStructApp (tType : Expr) (checkStuck := true) : MetaM LBool := do
+  if checkStuck then
+    if let some _ ← getStuckMVar? tType then return .undef
+  let hd := tType.getAppFn
+  matchConstNonRecStructure hd (fun _ => pure .false) fun _ _ ctorVal => do
+    unless ← useEtaStruct ctorVal.induct do
+      return .false
+    ulStat? 10
+    let ctorType := (← instantiateTypeLevelParams ctorVal.toConstantVal hd.constLevels!)
+        |>.getForallBodyMaxDepth tType.getAppNumArgs
+        |>.instantiateRev tType.getAppArgs
+    match ← isUnitLikeFieldsLazy ctorType with
+    | some r => return r
+    | none =>
+      ulStat? 11
+      forallTelescope ctorType fun xs _ => do
+        for e in xs do
+          let ty ← e.fvarId!.getType
+          if ← isProp ty then continue
+          let isUnit ← isUnitLikeType ty
+          if isUnit matches .true then continue
+          return isUnit
+        return .true
+
+/--
+Checks the fields of an instantiated constructor type without introducing local variables.
+Returns `none` if a field that is not obviously a proposition depends on an earlier field.
+-/
+private partial def isUnitLikeFieldsLazy (ty : Expr) : MetaM (Option LBool) := do
+  match ty with
+  | .forallE _ d b _ =>
+    if d.hasLooseBVars then
+      if (← isPropQuick d) matches .true then isUnitLikeFieldsLazy b else return none
+    else if ← isProp d then isUnitLikeFieldsLazy b
+    else
+      let isUnit ← isUnitLikeType d
+      if isUnit matches .true then isUnitLikeFieldsLazy b else return some isUnit
+  | _ => return some .true
+
 /-- Takes a type of the form `A1 -> ... -> An-> I As`, checks that `I` is a (non-recursive) structure, and that each (instantiated) fields is itself either a proposition or a unit-like type-/
-private partial def isUnitLikeTypeCore (e : Expr) : MetaM LBool :=
+private partial def isUnitLikeTypeCore (e : Expr) : MetaM LBool := do
+  ulStat? 29
   forallTelescopeReducing (whnfType := true) e fun _ tType => do
     if let some _ ← getStuckMVar? tType then return .undef
     let hd := tType.getAppFn
@@ -2444,16 +2833,115 @@ private partial def isUnitLikeTypeCore (e : Expr) : MetaM LBool :=
           return isUnit
         return .true
 end
+
+/-- Reference implementation (no cache, no quick checks), used to validate the quick checks. -/
+private partial def isUnitLikeTypeRef (e : Expr) : MetaM LBool := do
+  let e ← instantiateMVars e
+  forallTelescopeReducing (whnfType := true) e fun _ tType => do
+    if let some _ ← getStuckMVar? tType then return .undef
+    let hd := tType.getAppFn
+    matchConstNonRecStructure hd (fun _ => pure .false) fun _ _ ctorVal => do
+      unless ← useEtaStruct ctorVal.induct do
+        return .false
+      let ctorType := (← instantiateTypeLevelParams ctorVal.toConstantVal hd.constLevels!)
+          |>.getForallBodyMaxDepth tType.getAppNumArgs
+          |>.instantiateRev tType.getAppArgs
+      forallTelescope ctorType fun xs _ => do
+        for e in xs do
+          let ty ← e.fvarId!.getType
+          if ← isProp ty then continue
+          let isUnit ← isUnitLikeTypeRef ty
+          if isUnit matches .true then continue
+          return isUnit
+        return .true
+
+/-- The rule on `master`: only structures without any field. -/
+private def isDefEqUnitLikeOld (t : Expr) (s : Expr) : MetaM Bool := do
+  let tType ← whnf (← inferType t)
+  matchConstNonRecStructure tType.getAppFn (fun _ => return false) fun _ _ ctorVal => do
+    if ctorVal.numFields != 0 then
+      return false
+    else if (← useEtaStruct ctorVal.induct) then
+      Meta.isExprDefEqAux tType (← inferType s)
+    else
+      return false
+
+/-- Variants using the full term-level check. -/
+@[inline] private def unitLikeUsesTermQuick (v : Nat) : Bool :=
+  (v ≥ 20 && v ≤ 24) || v == 26 || v == 27 || (v ≥ 30 && v ≤ 34)
+
+private def isDefEqUnitLikeStats (t : Expr) (s : Expr) : MetaM Bool := do
+  let v := unitLikeVariant
+  let env ← getEnv
+  let lctx ← getLCtx
+  let mode := (← getConfig).etaStruct
+  ulStat 0
+  let t0 ← IO.monoNanosNow
+  let qt := termTypeQuick lctx env mode t
+  let qs := if qt matches .reject then qt else termTypeQuick lctx env mode s
+  let t1 ← IO.monoNanosNow
+  ulStat 32 (t1 - t0)
+  if qt matches .reject then ulStat 1 else if qs matches .reject then ulStat 2
+  if unitLikeStatsMode == 2 then
+    -- validation against the reference implementation
+    let tType ← inferType t
+    let ref ← isUnitLikeTypeRef tType
+    let r ← if ref matches .true then Meta.isExprDefEqAux tType (← inferType s) else pure false
+    if ref matches .true then
+      ulStat 21
+      if qt matches .reject then ulStat 40
+      if (typeHeadQuick lctx env mode true (!tType.hasMVar) tType tType 0) matches .reject | .stuck then ulStat 42
+      let tTypeI ← instantiateMVars tType
+      if (typeHeadQuick lctx env mode true true tTypeI tTypeI 0) matches .reject | .stuck then ulStat 42
+      if tTypeI.hasExprMVar then ulStat 23
+    if r then
+      ulStat 22
+      if qs matches .reject then ulStat 41
+    -- the variant under test must agree with the reference
+    let mine ← isUnitLikeType tType
+    if (mine matches .true) != (ref matches .true) then
+      ulStat 43
+      ulHead `mismatch (tType.getForallBody.getAppFn.constName?.getD `none)
+    return r
+  if unitLikeUsesTermQuick v && (qt matches .reject || qs matches .reject) then
+    return false
+  let t2 ← IO.monoNanosNow
+  let tType ← inferType t
+  let t3 ← IO.monoNanosNow
+  ulStat 33 (t3 - t2)
+  let isUnit ← isUnitLikeType tType
+  let t4 ← IO.monoNanosNow
+  ulStat 34 (t4 - t3)
+  if isUnit matches .false | .undef then return false
+  ulStat 21
+  let r ← Meta.isExprDefEqAux tType (← inferType s)
+  if r then ulStat 22
+  return r
+
 /--
   Return `true` if the types of the given expressions is a non-recursive, non-indexed inductive datatype
   with a single constructor for which all fields are unit-like or Prop types,
   or a dependent arrow for which the codomain is unit-like.
 -/
 private def isDefEqUnitLike (t : Expr) (s : Expr) : MetaM Bool := do
-  let tType ← inferType t
-  let isUnit ← isUnitLikeType tType
-  if isUnit matches .false | .undef then return false
-  Meta.isExprDefEqAux tType (← inferType s)
+  if unitLikeStatsMode != 0 then
+    isDefEqUnitLikeStats t s
+  else
+    let v := unitLikeVariant
+    if v == 0 then
+      isDefEqUnitLikeOld t s
+    else
+      if unitLikeUsesTermQuick v then
+        let env ← getEnv
+        let lctx ← getLCtx
+        let mode := (← getConfig).etaStruct
+        if termTypeQuick lctx env mode t matches .reject then return false
+        if v != 34 then
+          if termTypeQuick lctx env mode s matches .reject then return false
+      let tType ← inferType t
+      let isUnit ← isUnitLikeType tType
+      if isUnit matches .false | .undef then return false
+      Meta.isExprDefEqAux tType (← inferType s)
 
 /--
   The `whnf` procedure has support for unfolding class projections when the

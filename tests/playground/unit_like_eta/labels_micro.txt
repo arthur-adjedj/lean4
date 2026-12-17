@@ -1,0 +1,29 @@
+Nat
+Type (terms are types)
+Nat → Nat
+String
+Nat × Nat
+TwoNat
+Fin 5
+Array Nat
+MyNat (def)
+M Nat (monad stack)
+MetaM Nat
+Wrap (Wrap Nat)
+?α
+List ?α
+?α × Nat
+α (fvar)
+List α
+α × β
+α → β
+Option (α × β)
+Monad m
+m α
+StateT α m β
+Unit × α
+Unit (succeeds)
+Empty0 (succeeds)
+Unit × Unit (succeeds*)
+Deep (succeeds*)
+Nat → Unit (succeeds*)

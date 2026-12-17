@@ -1,0 +1,55 @@
+Foo Nat Unit: default=true reducible=true
+Foo Nat Nat: default=false reducible=false
+Bar: default=true reducible=true
+BoolWrap: default=false reducible=false
+Dep: default=true reducible=true
+DepData: default=true reducible=false
+Fn: default=true reducible=true
+UnitClass Nat: default=true reducible=true
+SortField: default=false reducible=false
+PolyBox Unit: default=true reducible=true
+PolyBox True: default=true reducible=true
+PolyBox Nat: default=false reducible=false
+Nest: default=true reducible=true
+UnitAlias: default=true reducible=false
+UnitAbbrev: default=true reducible=true
+UnitIrred: default=false reducible=false
+OpaqueTy: default=false reducible=false
+AxTy: default=false reducible=false
+Nat → Unit: default=true reducible=true
+Nat → Nat: default=false reducible=false
+(α : Type) → α: default=false reducible=false
+(α : Type) → α → Unit: default=true reducible=true
+id (Nat → id Unit): default=true reducible=false
+Unit × Unit: default=true reducible=true
+Unit × Nat: default=false reducible=false
+PUnit × True (PProd): default=true reducible=true
+Subtype (fun _ : Unit => True): default=true reducible=true
+Sigma (fun _ : Unit => Unit): default=true reducible=true
+Sigma (fun _ : Unit => Nat): default=false reducible=false
+Quot (fun _ _ : Unit => True): default=false reducible=false
+Id Unit: default=true reducible=false
+StateM Unit Unit: default=true reducible=false
+Type: default=false reducible=false
+True: default=true reducible=true
+Fin 1: default=false reducible=false
+α: default=false reducible=false
+Unit × α: default=false reducible=false
+α → Unit: default=true reducible=true
+PolyBox p: default=true reducible=true
+PLift p: default=true reducible=true
+Foo α Unit: default=true reducible=true
+β (let β := Unit): default=true reducible=true
+β × β: default=true reducible=true
+?m: default=false reducible=false
+Unit × ?m: default=false reducible=false
+?m → Unit: default=true reducible=true
+Foo ?m Unit: default=true reducible=true
+Unit × Unit (etaStruct := none): default=false reducible=false
+UnitClass Nat (etaStruct := notClasses): default=false reducible=false
+Unit × Unit (etaStruct := notClasses): default=true reducible=true
+lit 1 =?= 2: false
+() =?= PUnit.unit: true
+u =?= (): true
+q =?= (u, u): true
+(u, u) =?= q: true

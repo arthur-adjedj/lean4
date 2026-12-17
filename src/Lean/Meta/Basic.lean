@@ -533,7 +533,7 @@ instance : BudgetedBEq ExprConfigCacheKey where
 abbrev InferTypeCache  := BudgetedCache ExprConfigCacheKey Expr
 abbrev FunInfoCache    := PersistentHashMap InfoCacheKey FunInfo
 abbrev WhnfCache       := PersistentHashMap ExprConfigCacheKey Expr
-abbrev IsUnitLikeCache := PersistentHashMap ExprConfigCacheKey Bool
+abbrev IsUnitLikeCache := PersistentHashMap ExprConfigCacheKey LBool
 
 structure DefEqCacheKey where
   private mk ::
@@ -585,7 +585,16 @@ structure Cache where
   whnf           : WhnfCache := {}
   defEqTrans     : DefEqCache := {} -- transient cache for terms containing mvars or using nonstandard configuration options, it is frequently reset.
   defEqPerm      : DefEqCache := {} -- permanent cache for terms not containing mvars and using standard configuration options
+  /--
+  Whether a closed type is unit-like (see `isDefEqUnitLike`). Like `whnf`, this only depends on the
+  environment and the configuration.
+  -/
   isUnitLike     : IsUnitLikeCache := {}
+  /--
+  Whether a type containing free variables or metavariables is unit-like. The answer may depend on
+  the local context and the metavariable context, so this cache is reset together with `defEqPerm`.
+  -/
+  isUnitLikeLocal : IsUnitLikeCache := {}
   /--
   Default unfoldings of applications of definitions (see `unfoldDefinition?`): the value of the head
   constant at its universe levels, beta-reduced with the arguments. This only depends on the
@@ -890,16 +899,16 @@ def resetCache : MetaM Unit :=
   modifyCache fun _ => {}
 
 @[inline] def modifyInferTypeCache (f : InferTypeCache → InferTypeCache) : MetaM Unit :=
-  modifyCache fun ⟨ic, c1, c2, c3, c4, c5, c6, c7⟩ => ⟨f ic, c1, c2, c3, c4, c5, c6, c7⟩
+  modifyCache fun ⟨ic, c1, c2, c3, c4, c5, c6, c7, c8⟩ => ⟨f ic, c1, c2, c3, c4, c5, c6, c7, c8⟩
 
 @[inline] def modifyDefEqTransientCache (f : DefEqCache → DefEqCache) : MetaM Unit :=
-  modifyCache fun ⟨c1, c2, c3, c4, defeqTrans, c5, c6, c7⟩ => ⟨c1, c2, c3, c4, f defeqTrans, c5, c6, c7⟩
+  modifyCache fun ⟨c1, c2, c3, c4, defeqTrans, c5, c6, c7, c8⟩ => ⟨c1, c2, c3, c4, f defeqTrans, c5, c6, c7, c8⟩
 
 @[inline] def modifyDefEqPermCache (f : DefEqCache → DefEqCache) : MetaM Unit :=
-  modifyCache fun ⟨c1, c2, c3, c4, c5, defeqPerm, c6, c7⟩ => ⟨c1, c2, c3, c4, c5, f defeqPerm, c6, c7⟩
+  modifyCache fun ⟨c1, c2, c3, c4, c5, defeqPerm, c6, c7, c8⟩ => ⟨c1, c2, c3, c4, c5, f defeqPerm, c6, c7, c8⟩
 
 @[inline] def modifyUnfoldCache (f : UnfoldCache → UnfoldCache) : MetaM Unit :=
-  modifyCache fun ⟨c1, c2, c3, c4, c5, c6, c7, unfold⟩ => ⟨c1, c2, c3, c4, c5, c6, c7, f unfold⟩
+  modifyCache fun ⟨c1, c2, c3, c4, c5, c6, c7, c8, unfold⟩ => ⟨c1, c2, c3, c4, c5, c6, c7, c8, f unfold⟩
 
 def mkExprConfigCacheKey (expr : Expr) : MetaM ExprConfigCacheKey :=
   return { expr, configKey := (← read).configKey }
@@ -915,7 +924,7 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
   return { expr, nargs?, configKey := (← read).configKey }
 
 @[inline] def resetDefEqPermCaches : MetaM Unit :=
-  modifyDefEqPermCache fun _ => {}
+  modifyCache fun c => { c with defEqPerm := {}, isUnitLikeLocal := {} }
 
 /-- Resets both tiers of the type class resolution cache; see `SynthInstanceCache`. -/
 def resetSynthInstanceCache : MetaM Unit := do
